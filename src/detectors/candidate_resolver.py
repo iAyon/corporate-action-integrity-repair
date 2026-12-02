@@ -582,48 +582,37 @@ def resolve_all_candidates():
     for row in status_counts:
         print(f"  - {row['status']}: {row['count']:,} fixes")
 
-    # Generate benchmark verdicts artifact
-    benchmarks = {
-        "GIL": {
-            "name": "Gildan Activewear Inc.",
-            "date": "2007-05-25",
-            "verdict": "missing_2_for_1_split",
-            "status": "pending_review",
-            "persistence": "held at $35 level for 20+ trading days",
-            "action": "create split_ratio = 2.0"
-        },
-        "ASFI": {
-            "name": "Asta Funding, Inc.",
-            "date": "2018-03-01",
-            "verdict": "explained_by_special_dividend",
-            "status": "verified_no_change",
-            "action": "no_action ($5.30 cash dividend explains 50% price drop)"
-        },
-        "AAC": {
-            "name": "Australia Acquisition Corp (2012) vs AAC Holdings Inc (2014)",
-            "verdict": "ticker_reuse_unlinked",
-            "status": "verified_no_change",
-            "action": "no_action (prevented CIK collision with modern issuer)"
-        },
-        "MARA": {
-            "name": "Marathon Digital Holdings",
-            "verdict": "oscillating_bid_ask_noise",
-            "status": "verified_no_change",
-            "action": "no_action (suppressed alternating 2:1 and 1:2 tick noise)"
-        },
-        "CAROLINA_TRUST": {
-            "name": "Carolina Trust Bank (CART)",
-            "verdict": "ticker_reuse_unlinked",
-            "status": "verified_no_change",
-            "action": "no_action (blocked linking to Maplebear / Instacart)"
-        },
-        "TTF": {
-            "name": "Thai Capital Fund",
-            "verdict": "valid_fund_capital_distribution",
-            "status": "verified_no_change",
-            "action": "no_action (validated registered closed-end fund capital distribution)"
+    # Generate benchmark verdicts artifact programmatically from actual DB outputs
+    cur.execute(f"""
+        SELECT p.ticker, c.company_name, p.date, p.fix_type, p.verdict, p.status,
+               p.action, p.proposed_value, p.cik, p.explanation
+        FROM {PG_SCHEMA}.proposed_fixes p
+        JOIN {PG_SCHEMA}.flagged_candidates c ON p.case_id = c.case_id
+        WHERE (p.ticker = 'ASFI' AND p.date = '2018-03-01')
+           OR (p.ticker = 'AACG' AND p.date = '2021-02-04')
+           OR (p.ticker = 'TTF' AND p.date = '2015-01-16')
+           OR (p.ticker = 'REX' AND p.fix_type = 'company_association')
+           OR (p.ticker = 'APTFF')
+           OR (p.ticker = 'CART' AND p.fix_type = 'company_association')
+           OR (p.ticker = 'MARA' AND p.date = '2012-11-08')
+           OR (p.ticker = 'GIL' AND p.date = '2007-05-25')
+        ORDER BY p.ticker, p.date, p.fix_type;
+    """)
+    benchmarks = {}
+    for row in cur.fetchall():
+        key = f"{row['ticker']}_{row['fix_type']}"
+        benchmarks[key] = {
+            "ticker": row["ticker"],
+            "name": row["company_name"],
+            "date": str(row["date"]) if row["date"] else None,
+            "fix_type": row["fix_type"],
+            "verdict": row["verdict"],
+            "status": row["status"],
+            "action": row["action"],
+            "proposed_value": row["proposed_value"],
+            "cik": row["cik"],
+            "explanation": row["explanation"],
         }
-    }
     
     out_dir = DATA_DIR / "output"
     out_dir.mkdir(parents=True, exist_ok=True)

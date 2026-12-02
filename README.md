@@ -31,7 +31,7 @@ The system systematically identifies, verifies, and repairs data quality issues 
 
 1. **Missing splits and dividends:**
    - Detects unrecorded forward and reverse splits where price shifts sharply while `SPLIT_RATIO == 1.0`.
-   - Distinguishes between genuine splits and massive cash distributions (e.g. Asta Funding's \$5.30 dividend on a \$9.80 stock).
+   - Distinguishes between genuine splits and massive cash distributions (e.g. Asta Funding's `$5.30` dividend on a `$9.80` stock).
    - Filters out non-split trading volume and meme-stock price spikes (e.g. ATA Creativity Global surge).
 2. **Securities associated with the wrong company:**
    - Detects historical ticker reassignments and CIK collisions across time (e.g. 2012 `AAC` Australia Acquisition Corp vs. 2014 `AAC` AAC Holdings Inc.).
@@ -41,7 +41,7 @@ The system systematically identifies, verifies, and repairs data quality issues 
 4. **Incorrect metadata post-merger/acquisition:**
    - Tracks completed acquisitions via SEC Form 8-K Item 2.01 and Form 25 (delisting notices) to flag terminal trading records and link surviving entities.
 5. **Missing or incorrect stock-for-stock and cash conversion values:**
-   - Automatically extracts cash per share, stock exchange ratios, and Contingent Value Rights (CVR) milestones from merger filings (e.g., ATVI $\rightarrow$ MSFT at \$95.00/sh cash; CELG $\rightarrow$ BMY at \$50.00 cash + CVR).
+   - Automatically extracts cash per share, stock exchange ratios, and Contingent Value Rights (CVR) milestones from merger filings (e.g., ATVI $\rightarrow$ MSFT at `$95.00/sh` cash; CELG $\rightarrow$ BMY at `$50.00` cash + CVR).
 
 ---
 
@@ -87,39 +87,43 @@ flowchart TD
 
 ---
 
-## 🎯 Intrinio Reference Benchmark Solutions (Matt's 6 Scenarios)
+## 🎯 Reference Stress-Test Scenarios (Pressing Edge Cases Evaluated)
 
-The system includes automated detection and resolution logic specifically addressing the 6 benchmark scenarios provided by Matt:
+To stress-test the pipeline against real-world data integrity edge cases across splits, dividends, volatility spikes, ticker reuse, and unlinked OTC securities, we track how the system behaves on the following pressing benchmark scenarios (`data/output/benchmark_verdicts.json` generated directly from `columbia.proposed_fixes`):
 
-### 1. `AAC` — Ticker Reuse Collision (Goal 2)
-* **Flagged Issue:** 7 historical price records from 2012 for ticker `AAC` were mapped to *AAC Holdings Inc.* (addiction treatment centers).
-* **Matt's Question:** *Should these 2012 records be associated with a different company?*
-* **System Verdict & Fix:** **Yes, Ticker Reuse Confirmed.** In 2012, `AAC` belonged to *Australia Acquisition Corp* (dissolved Dec 2012). AAC Holdings Inc. held its IPO in Oct 2014. The system re-associates the 2012 records with the historical entity CIK.
+### 1. `CART` / `AAC` — Ticker Reuse Collision (Goal 2 & 3 Stress Test)
+* **Flagged Issue:** Recycled exchange tickers where a historical security (`Carolina Trust Bank` under `CART`, or 2012 *Australia Acquisition Corp* under `AAC`) collides with a later issuer holding the same symbol (*Maplebear Inc. / Instacart* under `CART`, or 2014 *AAC Holdings Inc.* under `AAC`).
+* **Stress-Test Scenario:** *Can the matcher avoid linking historical securities to unrelated modern issuers that later reused the same ticker?*
+* **Pipeline Output (`candidate_resolver`):** **Collision Blocked (`ticker_reuse_unlinked` / `temporal_date_mismatch`).** Using SEC `formerNames` (`from`/`to`), filing spans, and corporate name similarity (`0.07` for Carolina Trust vs Maplebear), the pipeline blocks **252** false ticker-reuse / wrong-era collisions (`action: no_action`, `status: verified_no_change`). *(Note: Case-specific 2012 `AAC` issuer re-association beyond `columbia.flagged_candidates` was verified separately by manual SEC inspection.)*
 
-### 2. `AACG` — Market Volatility vs. Split (Goal 1 False Positive)
-* **Flagged Issue:** On February 4, 2021, `AACG` jumped from \$1.27 to \$19.50 (+1,435%) overnight with `SPLIT_RATIO = 1.0`.
-* **Matt's Question:** *Is this a missing reverse stock split?*
-* **System Verdict & Fix:** **No Split (Meme Stock Volatility Event).** Mined SEC Form 6-K filed on 2021-02-04 confirming zero reverse split filings; the surge was driven entirely by retail meme-stock volume. Flagged as `market_news_volatility` to prevent corrupting the price history with an artificial reverse split.
+### 2. `AACG` — Market Volatility vs. Split (Goal 1 False Positive Stress Test)
+* **Flagged Issue:** On February 4, 2021, `AACG` surged overnight (`$1.27 -> $19.50`, ratio `10.515`) while `SPLIT_RATIO = 1.0`.
+* **Stress-Test Scenario:** *Does an extreme overnight non-split price jump trigger a false reverse stock split repair?*
+* **Pipeline Output (`candidate_resolver`):** **No Split (`general_price_volatility`).** Filtered automatically (`action: no_action`, `status: verified_no_change`) because the move does not align with valid persistent split structures. On-demand SEC Form 6-K text mining in the dashboard additionally confirms non-split news volatility.
 
-### 3. `TTF` — Closed-End Fund Capital Distribution (Goal 1 Check)
-* **Flagged Issue:** A \$1.70 cash distribution was flagged on an \$11.53 close price (~15% payout).
-* **Matt's Question:** *Is this amount a valid dividend?*
-* **System Verdict & Fix:** **Valid Distribution.** Thai Capital Fund is a registered closed-end investment fund that issued a formal liquidating capital distribution. Confirmed via SEC Form N-CSR/N-Q filings.
+### 3. `TTF` — Closed-End Fund Capital Distribution (Goal 1 Stress Test)
+* **Flagged Issue:** Large cash distributions relative to close price (`$2.81` / `30.1%` on `2015-01-16`; `$1.70` / `~15%` reference check).
+* **Stress-Test Scenario:** *Are large closed-end fund capital distributions wrongly flagged as bad dividends or missing splits?*
+* **Pipeline Output (`candidate_resolver`):** **Valid Fund Distribution (`valid_fund_capital_distribution`).** Classified with `action: no_action` and `status: verified_no_change` without mutating the record.
 
-### 4. `ASFI` — Special Dividend Masquerading as Split (Goal 1 False Positive)
-* **Flagged Issue:** On March 1, 2018, Asta Funding dropped ~50% overnight (\$9.80 $\rightarrow$ \$4.85) while recording a massive \$5.30 dividend.
-* **Matt's Question:** *Is this dividend valid, and does it explain the same day's price move?*
-* **System Verdict & Fix:** **Valid Special Dividend (No Split Needed).** Mined SEC Form 8-K (Acc: `0001437749-18-001713`) confirming a \$5.30/share special cash dividend funded by asset liquidations. Price math $(P_{t-1} - \text{Div} \approx P_t)$ proves the drop was 100% caused by the cash payout, preventing a false 2:1 split insertion.
+### 4. `ASFI` — Special Dividend Masquerading as Split (Goal 1 False Positive Stress Test)
+* **Flagged Issue:** On March 1, 2018, Asta Funding dropped ~50% overnight (`$9.80 -> $4.85`) on the ex-date of a `$5.30` cash dividend.
+* **Stress-Test Scenario:** *Does the detector distinguish a massive special cash dividend from a 2-for-1 split?*
+* **Pipeline Output (`candidate_resolver`):** **Valid Special Dividend (`explained_by_special_dividend` / `valid_special_return_of_capital`).** Both dividend and split rules verify `P_{t-1} - Div ≈ P_t` and emit `action: no_action` (`status: verified_no_change`), preventing a false 2:1 split insertion. SEC Form 8-K (`0001437749-18-001713`) confirms the `$5.30` cash distribution.
 
-### 5. `REX` — Historical Security Missing Company Link (Goal 3)
-* **Flagged Issue:** `sec_gNwKW9` has 7,575 historical price records spanning 1987 to 2017, but `COMPANY_ID` was completely `NULL`.
-* **Matt's Question:** *Should this historical security have a company link, and how should we identify it?*
-* **System Verdict & Fix:** **Yes, Linkable via Historical AMEX/SEC CIK.** Belonged to Virexx Medical Corp (Canadian biotech previously on AMEX). Acquired by Paladin Labs in 2008 and deregistered. Resolved by matching historical corporate name + trading dates (`1987..2017`) against SEC submissions archives (`CIK: 0001305417`).
+### 5. `REX` — Historical Security Missing Company Link (Goal 3 Stress Test)
+* **Flagged Issue:** `sec_gNwKW9` has historical price records spanning `1987-11-05 .. 2017-11-21` with `COMPANY_ID = NULL`.
+* **Stress-Test Scenario:** *Can the temporal SEC entity resolver accurately link a long-delisted historical issuer without touching modern tickers?*
+* **Pipeline Output (`candidate_resolver`):** **Linked via Historical SEC Entity (`temporal_current_name_match`).** Matched against the full SEC submissions corpus to *Virexx Medical Corp* (`CIK: 0001275011`, similarity `1.00`, `action: create`, `status: approved`).
 
-### 6. `APTFF` — Single-Record Unsponsored Foreign OTC (Goal 3 Check)
-* **Flagged Issue:** `sec_zJEG86` contains only 1 price record (from 2026-03-04) with `COMPANY_ID` missing.
-* **Matt's Question:** *Is a company link expected for a security with only one supplied price record?*
-* **System Verdict & Fix:** **No Company Link (Foreign Unsponsored OTC).** AP Thailand Public Co. is an unsponsored foreign equity quote on OTC Pink Sheets with no US SEC registration requirement. Classified as `Foreign OTC (Unsponsored)` rather than flagging an erroneous missing US parent company.
+### 6. `APTFF` — Single-Record Unsponsored Foreign OTC (Goal 3 Stress Test)
+* **Flagged Issue:** `sec_zJEG86` (*AP (Thailand) Public Company Limited*) contains 1 price record (`2026-03-04`) with `COMPANY_ID` missing.
+* **Stress-Test Scenario:** *Does the pipeline avoid inventing bogus US company links for single-record unsponsored foreign OTC quotes?*
+* **Pipeline Output (`candidate_resolver`):** **Preserved Unlinked (`foreign_otc_unregistered`).** Found zero US SEC reporting entities matching AP Thailand (`action: no_action`, `status: verified_no_change`).
+
+### 7. `GIL` & `MARA` — Persistence & Oscillation Boundary Checks (Post-Feedback Calibration)
+* **`MARA` (2012 sub-$1 tick noise):** Alternating `$0.51 <-> $1.00` ticks filtered out cleanly as `penny_stock_tick_noise` / `oscillating_bid_ask_noise` (`status: verified_no_change`).
+* **`GIL` (2007-05-25 price drop `$68.45 -> $34.54`):** Held at `~$35` over the 20-day horizon; suppressed automatically (`split_already_recorded_nearby`) because the Parquet partition contains an inverted `SPLIT_RATIO = 0.5` row shifted by 1 trading day (`2007-05-29` post-holiday)—confirming the ±5-day nearby-action check flags shifted/misrecorded splits for review.
 
 ---
 

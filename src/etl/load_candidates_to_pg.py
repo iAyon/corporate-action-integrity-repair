@@ -1,5 +1,5 @@
 """
-Loader script to upload Matt's flagged candidate records (14,187 cases)
+Loader script to upload the flagged benchmark candidate records (14,187 cases)
 from Excel directly into the Intrinio AWS RDS PostgreSQL database (schema: columbia).
 """
 
