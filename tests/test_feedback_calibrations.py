@@ -42,16 +42,27 @@ class TestEmployerFeedbackCalibrations(unittest.TestCase):
         sim, is_match = match_company_names("Clover Leaf Financial", "Clover Health Investments, Corp.")
         self.assertFalse(is_match)
 
+        # 6. Generic shared suffix words without matching stem (Brantley Capital != Triangle Capital)
+        sim, is_match = match_company_names("Brantley Capital Corp.", "Triangle Capital CORP")
+        self.assertFalse(is_match)
+
+        # 7. Single-word prefix collision (Polaris Ltd != Polaris Industries Inc)
+        sim, is_match = match_company_names("Polaris Ltd", "POLARIS INDUSTRIES INC/MN")
+        self.assertFalse(is_match)
+
     def test_company_name_similarity_blocks_lp_vs_inc(self):
         # Sunoco Inc vs Sunoco LP (different entity structures)
         sim, is_match = match_company_names("Sunoco Inc", "Sunoco LP")
         self.assertFalse(is_match)
 
     def test_company_name_similarity_accepts_valid_matches(self):
-        # America Movil
+        # America Movil (full punctuation & SEC slash variants)
         sim, is_match = match_company_names("America Movil", "AMERICA MOVIL SAB DE CV")
         self.assertTrue(is_match)
-        self.assertGreaterEqual(sim, 0.70)
+        self.assertGreaterEqual(sim, 0.95)
+        sim2, is_match2 = match_company_names("America Movil S.A.B.DE C.V.", "AMERICA MOVIL SAB DE CV/")
+        self.assertTrue(is_match2)
+        self.assertEqual(sim2, 1.0)
 
         # Nanobiotix
         sim, is_match = match_company_names("Nanobiotix", "NANOBIOTIX S.A.")

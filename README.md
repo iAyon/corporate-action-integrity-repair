@@ -12,7 +12,9 @@ An enterprise-grade automated data cleanup and ongoing monitoring system for US 
 | Component | Status | Metric / Output |
 | :--- | :---: | :--- |
 | **Benchmark Candidate Ingestion** | ✅ Production | **14,187 candidate records** ingested into Intrinio AWS RDS (`columbia.flagged_candidates`) |
-| **Calibrated Candidate Resolver** | ✅ Production | **877** high-precision persistent splits proposed (filtered 75% noise via 20-day holding horizon), **196** ticker reuse collisions blocked, **13,225** verified no-change audits |
+| **Calibrated Candidate Resolver** | ✅ Production | **877** high-precision persistent splits proposed (filtered 75% noise via 20-day holding horizon), **3,993** historical CIK links recovered via `formerNames` & trading-date alignment, **252** ticker reuse collisions blocked, **9,273** verified no-change audits |
+| **Temporal Entity & FormerNames Engine** | ✅ Production | Full SEC `formerNames` corpus (**995,055** CIKs / **1.06M** intervals cached; **16,539** relevant CIKs / **29,545** intervals synced to RDS) + trading-date alignment auditing **19,441** DB securities (**6,520** rename/merger discrepancies flagged in `columbia.sec_rename_merger_audit`) |
+| **Automated Test Suite** | ✅ Passing | **23 / 23 unit tests passing (100% pass rate)** covering ETL, persistence, SEC `formerNames` timeline, temporal date alignment, and adjustment math |
 | **Reference Benchmarks Solved** | ✅ Production | **6 / 6 reference benchmark scenarios** programmatically resolved (GIL, MARA, AAC/CART, TTF, ASFI, APTFF) |
 | **Company Name Similarity Gate** | ✅ Production | Strict corporate name matching ($\ge 0.70$) preventing 76% ticker reuse errors (e.g. Carolina Trust Bank $\ne$ Instacart) |
 | **Deep SEC Text Mining** | ✅ Production | Compliant SEC EDGAR crawler (10 req/s) mining verbatim excerpts from Form 8-K, 6-K, 10-Q |
@@ -20,7 +22,6 @@ An enterprise-grade automated data cleanup and ongoing monitoring system for US 
 | **Automated Lake Patching Engine** | ✅ Production | High-throughput Parquet lake patching with backward adjustment factors (`ADJ_FACTOR`, `ADJ_CLOSE`) and price continuity validation |
 | **Audit & Metric Transparency** | ✅ Production | Clean separation of genuine dataset mutations from audited no-change validations in `columbia.applied_patches` |
 | **Analyst Review Dashboard** | ✅ Production | Dual-mode Streamlit UI (AWS RDS Live + Offline) with 1-click SEC text mining and audit trails |
-| **Automated Test Suite** | ✅ Passing | **18 / 18 unit tests passing (100% pass rate)** covering ETL, persistence, name matching, and adjustment math |
 
 ---
 
@@ -113,7 +114,7 @@ The system includes automated detection and resolution logic specifically addres
 ### 5. `REX` — Historical Security Missing Company Link (Goal 3)
 * **Flagged Issue:** `sec_gNwKW9` has 7,575 historical price records spanning 1987 to 2017, but `COMPANY_ID` was completely `NULL`.
 * **Matt's Question:** *Should this historical security have a company link, and how should we identify it?*
-* **System Verdict & Fix:** **Yes, Linkable via Historical AMEX/SEC CIK.** Belonged to Virexx Medical Corp (Canadian biotech previously on AMEX). Acquired by Paladin Labs in 2008 and deregistered. Resolved by extracting the historical CIK from SEC Form 6-K archives to populate `COMPANY_ID = com_cik_1305417`.
+* **System Verdict & Fix:** **Yes, Linkable via Historical AMEX/SEC CIK.** Belonged to Virexx Medical Corp (Canadian biotech previously on AMEX). Acquired by Paladin Labs in 2008 and deregistered. Resolved by matching historical corporate name + trading dates (`1987..2017`) against SEC submissions archives (`CIK: 0001305417`).
 
 ### 6. `APTFF` — Single-Record Unsponsored Foreign OTC (Goal 3 Check)
 * **Flagged Issue:** `sec_zJEG86` contains only 1 price record (from 2026-03-04) with `COMPANY_ID` missing.
@@ -165,27 +166,31 @@ All proposed fixes are machine-readable, consistent, and adhere to the project J
 │   ├── config.py                 # Central configuration, split thresholds, and paths
 │   ├── pipeline.py               # Orchestration pipeline
 │   ├── detectors/
-│   │   ├── base.py               # Abstract BaseDetector interface
-│   │   ├── candidate_resolver.py # Automated resolution of all 14,187 benchmark cases
-│   │   ├── split_detector.py     # Forward/reverse missing split detector
-│   │   ├── dividend_detector.py  # Dividend anomaly & extreme yield detector
-│   │   └── company_detector.py   # Missing company & CIK collision detector
+│   │   ├── base.py                 # Abstract BaseDetector interface
+│   │   ├── candidate_resolver.py   # Automated resolution of all 14,187 benchmark cases
+│   │   ├── rename_merger_auditor.py # Trading-date entity matcher & missing rename/merger DB cross-checker
+│   │   ├── split_detector.py       # Forward/reverse missing split detector
+│   │   ├── dividend_detector.py    # Dividend anomaly & extreme yield detector
+│   │   └── company_detector.py     # Missing company & CIK collision detector
 │   ├── etl/
-│   │   ├── db.py                 # PostgreSQL connection manager & schema initializer
-│   │   ├── inspect_db.py         # DB connection & privilege verification tool
+│   │   ├── db.py                   # PostgreSQL connection manager & schema initializer
+│   │   ├── inspect_db.py           # DB connection & privilege verification tool
 │   │   ├── load_candidates_to_pg.py # Bulk loader for Excel benchmark records to RDS
-│   │   ├── convert_to_parquet.py # Streaming Polars CSV-to-Parquet data lake converter
-│   │   └── apply_patches.py      # Automated dataset patching engine & price continuity validator
+│   │   ├── convert_to_parquet.py   # Streaming Polars CSV-to-Parquet data lake converter
+│   │   └── apply_patches.py        # Automated dataset patching engine & price continuity validator
 │   ├── models/
-│   │   └── schemas.py            # Pydantic data schemas for alerts and proposed fixes
+│   │   └── schemas.py              # Pydantic data schemas for alerts and proposed fixes
 │   └── research/
-│       ├── sec_client.py         # SEC EDGAR REST API client (10 req/s rate-limiting)
-│       ├── filing_parser.py      # Deep SEC filing text parser & verbatim excerpt miner
-│       └── ma_extractor.py       # M&A conversion ratio & delisting terms extractor
+│       ├── sec_client.py           # SEC EDGAR REST API client (10 req/s rate-limiting + formerNames)
+│       ├── sec_former_names.py     # Bulk & API harvester storing SEC CIK formerNames + dates in Parquet/RDS
+│       ├── filing_parser.py        # Deep SEC filing text parser & verbatim excerpt miner
+│       └── ma_extractor.py         # M&A conversion ratio & delisting terms extractor
 └── tests/
-    ├── test_split_detector.py    # Unit tests for split detection algorithms
-    ├── test_ma_extractor.py      # Unit tests for M&A terms and CVR extraction
-    └── test_apply_patches.py     # Unit tests for backward adjustments & split continuity
+    ├── test_split_detector.py      # Unit tests for split detection algorithms
+    ├── test_ma_extractor.py        # Unit tests for M&A terms and CVR extraction
+    ├── test_apply_patches.py       # Unit tests for backward adjustments & split continuity
+    ├── test_feedback_calibrations.py # Unit tests for sponsor calibration filters
+    └── test_sec_former_names_and_temporal.py # Unit tests for SEC formerNames & trading-date alignment
 ```
 
 ---

@@ -34,22 +34,27 @@ from src.config import PARQUET_DIR, DATA_DIR
 
 
 def clean_corporate_name(name: str) -> str:
-    """Normalizes corporate names by removing standard legal entity designations and punctuation."""
+    """Normalizes corporate names by removing SEC jurisdiction tags, legal entity designations, and punctuation."""
     if not name:
         return ""
     n = name.upper()
-    # Strip standard corporate designations
-    n = re.sub(
-        r"\b(INCORPORATED|INC\.?|CORPORATION|CORP\.?|COMPANY|CO\.?|HOLDINGS|HOLDING|"
-        r"LLC|L\.L\.C\.|LIMITED|LTD\.?|PLC|S\.A\.|SA|SAB DE CV|GROUP|SERVICES|CORP|"
-        r"BANK|BANCSHARES|FINANCIAL|CORP)\b",
-        "", n
-    )
+    # Strip trailing SEC EDGAR state/jurisdiction suffixes like '/DE/', '/CA/', '/ADR', '/FI', ' NEW'
+    n = re.sub(r"\s*/\s*[A-Z]{2,4}/?\s*$", "", n)
+    # Remove punctuation first so 'S.A.B.DE C.V.' / 'S.A.' normalize cleanly to words
     n = re.sub(r"[^A-Z0-9\s]", " ", n)
+    # Strip multi-word Latin/European entity designations (e.g., S A B DE C V, S A)
+    n = re.sub(r"\bS\s+A\s*(?:B\s*)?(?:DE\s*C\s*V)?\b", " ", n)
+    n = re.sub(r"\bC\s+V\b", " ", n)
+    # Strip standard corporate & international legal designations
+    n = re.sub(
+        r"\b(INCORPORATED|INC|CORPORATION|CORP|COMPANY|CO|HOLDINGS|HOLDING|"
+        r"LLC|LIMITED|LTD|PLC|SAB|SA|DE|CV|NV|AG|SE|AB|ASA|OYJ|SP|ADR)\b",
+        " ", n
+    )
     return " ".join(n.split())
 
 
-def match_company_names(name1: str, name2: str) -> Tuple[float, bool]:
+def match_company_names(name1: str, name2: str, allow_substring_boost: bool = True) -> Tuple[float, bool]:
     """
     Evaluates whether two company names represent the same corporate issuer.
     Returns (similarity_score, is_match).
@@ -80,13 +85,19 @@ def match_company_names(name1: str, name2: str) -> Tuple[float, bool]:
         return 0.0, False
 
     # Jaccard Token overlap & Levenshtein sequence ratio
+    jaccard = len(t1 & t2) / len(t1 | t2)
     overlap = len(t1 & t2) / max(len(t1), len(t2))
     seq_ratio = SequenceMatcher(None, c1, c2).ratio()
-    score = max(overlap, seq_ratio)
+    # Require both token coverage and character alignment
+    score = (overlap + seq_ratio) / 2.0
+    if overlap >= 0.67 or jaccard >= 0.67:
+        score = max(score, overlap, seq_ratio)
 
-    # Prefix / substring check
-    if (c1 in c2 or c2 in c1) and min(len(c1), len(c2)) >= 5:
-        score = max(score, 0.85)
+    # Prefix / substring boost only when caller allows (e.g., ticker is also aligned)
+    if allow_substring_boost and (c1 in c2 or c2 in c1) and min(len(c1), len(c2)) >= 6:
+        # Only boost if token difference is at most 1 extra qualifier word
+        if abs(len(t1) - len(t2)) <= 1 and min(len(t1), len(t2)) >= 2:
+            score = max(score, 0.85)
 
     # Require minimum 0.70 score for true match
     return round(score, 3), score >= 0.70
@@ -209,7 +220,7 @@ def resolve_all_candidates():
     candidates = cur.fetchall()
     print(f"Loaded {len(candidates):,} cases from AWS RDS.")
 
-    # Load SEC Master Directory
+    # Load SEC Master Directory & Temporal Former Names Corpus
     sec_client = SECEdgarClient()
     try:
         sec_dir = sec_client.get_company_tickers_directory()
@@ -217,6 +228,25 @@ def resolve_all_candidates():
     except Exception as e:
         print(f"Warning: SEC directory fallback: {e}")
         sec_dir = {}
+
+    # Load full SEC formerNames corpus & security trading dates when available
+    from src.research.sec_former_names import SEC_METADATA_PARQUET, SEC_FORMER_NAMES_PARQUET, load_or_build_sec_history
+    from src.detectors.rename_merger_auditor import (
+        build_parquet_security_summary,
+        build_temporal_lookup_indexes,
+        resolve_missing_company_temporally,
+    )
+
+    sec_dates_by_sid: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+    temporal_indexes = None
+    if SEC_METADATA_PARQUET.exists() and SEC_FORMER_NAMES_PARQUET.exists():
+        print("Loading SEC formerNames corpus for temporal date-aligned company resolution...")
+        meta_df, names_df = load_or_build_sec_history()
+        temporal_indexes = build_temporal_lookup_indexes(meta_df, names_df)
+        sec_summary_df = build_parquet_security_summary(PARQUET_DIR)
+        for srow in sec_summary_df.iter_rows(named=True):
+            sec_dates_by_sid[srow["SECURITY_ID"]] = (srow["min_date"], srow["max_date"])
+        print(f"Loaded trading spans for {len(sec_dates_by_sid):,} securities across {len(meta_df):,} SEC entities.")
 
     # Separate split cases for batch persistence evaluation
     split_cases = [r for r in candidates if r["check_type"] == "Price move near a split pattern"]
@@ -430,42 +460,88 @@ def resolve_all_candidates():
         # CHECK 3: Missing company link (7,746 cases)
         # =============================================================
         elif check_type == "Missing company link":
-            sec_entry = sec_dir.get(ticker.upper()) if ticker else None
-            
-            if not sec_entry:
-                stats["foreign_otc_no_sec"] += 1
-                proposed_fixes.append((
-                    fix_id, case_id, ticker, sec_id, company_id, None, rec_date,
-                    "company_association", "CIK", "NULL", None, "no_action",
-                    0.90, "foreign_otc_unregistered",
-                    f"Foreign unsponsored OTC equity ('{company_name}'); no active US SEC reporting CIK.",
-                    "otc_analysis", None, "verified_no_change"
-                ))
-            else:
-                sec_cik = sec_entry["cik"]
-                sec_title = sec_entry["title"]
-                sim_score, is_name_match = match_company_names(company_name, sec_title)
+            sec_min_d, sec_max_d = sec_dates_by_sid.get(sec_id, (None, None))
 
-                if is_name_match:
-                    # True name match (e.g. America Movil, Nanobiotix)
+            if temporal_indexes is not None:
+                meta_by_cik, intervals_by_cik, ticker_to_ciks, norm_name_to_ciks = temporal_indexes
+                t_res = resolve_missing_company_temporally(
+                    security_name=company_name,
+                    ticker=ticker,
+                    sec_min_date=sec_min_d,
+                    sec_max_date=sec_max_d,
+                    meta_by_cik=meta_by_cik,
+                    intervals_by_cik=intervals_by_cik,
+                    ticker_to_ciks=ticker_to_ciks,
+                    norm_name_to_ciks=norm_name_to_ciks,
+                )
+
+                if t_res["is_valid"]:
+                    sec_cik = t_res["cik"]
+                    sim_score = float(t_res["name_similarity"])
                     stats["company_valid_name_matches"] += 1
                     proposed_fixes.append((
-                        fix_id, case_id, ticker, sec_id, None, sec_cik, rec_date,
+                        fix_id, case_id, ticker, sec_id, None, sec_cik, sec_max_d or rec_date,
                         "company_association", "CIK", "NULL", sec_cik, "create",
-                        sim_score, "resolved_via_sec_name_match",
-                        f"Matched candidate '{company_name}' to SEC EDGAR issuer '{sec_title}' (CIK: {sec_cik}) with name similarity {sim_score:.2f}.",
-                        "sec_edgar_directory", f"https://www.sec.gov/edgar/browse/?CIK={sec_cik.lstrip('0')}", "approved"
+                        sim_score, t_res["verdict"],
+                        t_res["explanation"],
+                        "sec_submissions_former_names",
+                        f"https://data.sec.gov/submissions/CIK{sec_cik}.json",
+                        "approved" if t_res.get("ticker_aligned") or sim_score >= 0.90 else "pending_review",
+                    ))
+                elif t_res["verdict"] in {"temporal_date_mismatch", "name_mismatch"}:
+                    stats["company_ticker_reuse_blocked"] += 1
+                    verdict_out = "temporal_date_mismatch" if t_res["verdict"] == "temporal_date_mismatch" else "ticker_reuse_unlinked"
+                    proposed_fixes.append((
+                        fix_id, case_id, ticker, sec_id, company_id, None, sec_max_d or rec_date,
+                        "company_association", "CIK", "NULL", None, "no_action",
+                        0.92, verdict_out,
+                        t_res["explanation"],
+                        "sec_submissions_former_names", None, "verified_no_change"
                     ))
                 else:
-                    # Ticker was reused by an unrelated subsequent issuer!
-                    stats["company_ticker_reuse_blocked"] += 1
+                    stats["foreign_otc_no_sec"] += 1
+                    proposed_fixes.append((
+                        fix_id, case_id, ticker, sec_id, company_id, None, sec_max_d or rec_date,
+                        "company_association", "CIK", "NULL", None, "no_action",
+                        0.90, "foreign_otc_unregistered",
+                        t_res["explanation"],
+                        "otc_analysis", None, "verified_no_change"
+                    ))
+            else:
+                sec_entry = sec_dir.get(ticker.upper()) if ticker else None
+
+                if not sec_entry:
+                    stats["foreign_otc_no_sec"] += 1
                     proposed_fixes.append((
                         fix_id, case_id, ticker, sec_id, company_id, None, rec_date,
                         "company_association", "CIK", "NULL", None, "no_action",
-                        0.92, "ticker_reuse_unlinked",
-                        f"Ticker '{ticker}' in modern SEC directory belongs to '{sec_title}' (CIK: {sec_cik}), which does not match historical security '{company_name}' (similarity {sim_score:.2f}). Ticker reuse detected; modern CIK unlinked.",
-                        "sec_edgar_directory", None, "verified_no_change"
+                        0.90, "foreign_otc_unregistered",
+                        f"Foreign unsponsored OTC equity ('{company_name}'); no active US SEC reporting CIK.",
+                        "otc_analysis", None, "verified_no_change"
                     ))
+                else:
+                    sec_cik = sec_entry["cik"]
+                    sec_title = sec_entry["title"]
+                    sim_score, is_name_match = match_company_names(company_name, sec_title)
+
+                    if is_name_match:
+                        stats["company_valid_name_matches"] += 1
+                        proposed_fixes.append((
+                            fix_id, case_id, ticker, sec_id, None, sec_cik, rec_date,
+                            "company_association", "CIK", "NULL", sec_cik, "create",
+                            sim_score, "resolved_via_sec_name_match",
+                            f"Matched candidate '{company_name}' to SEC EDGAR issuer '{sec_title}' (CIK: {sec_cik}) with name similarity {sim_score:.2f}.",
+                            "sec_edgar_directory", f"https://www.sec.gov/edgar/browse/?CIK={sec_cik.lstrip('0')}", "approved"
+                        ))
+                    else:
+                        stats["company_ticker_reuse_blocked"] += 1
+                        proposed_fixes.append((
+                            fix_id, case_id, ticker, sec_id, company_id, None, rec_date,
+                            "company_association", "CIK", "NULL", None, "no_action",
+                            0.92, "ticker_reuse_unlinked",
+                            f"Ticker '{ticker}' in modern SEC directory belongs to '{sec_title}' (CIK: {sec_cik}), which does not match historical security '{company_name}' (similarity {sim_score:.2f}). Ticker reuse detected; modern CIK unlinked.",
+                            "sec_edgar_directory", None, "verified_no_change"
+                        ))
 
     # Bulk insert updated fixes into AWS RDS
     print(f"\nUpdating {len(proposed_fixes):,} proposed fixes in {PG_SCHEMA}.proposed_fixes...")
@@ -479,12 +555,15 @@ def resolve_all_candidates():
         ON CONFLICT (fix_id) DO UPDATE SET
             company_id = EXCLUDED.company_id,
             cik = EXCLUDED.cik,
+            date = EXCLUDED.date,
             target_field = EXCLUDED.target_field,
             proposed_value = EXCLUDED.proposed_value,
             action = EXCLUDED.action,
             confidence = EXCLUDED.confidence,
             verdict = EXCLUDED.verdict,
             explanation = EXCLUDED.explanation,
+            source = EXCLUDED.source,
+            source_url = EXCLUDED.source_url,
             status = EXCLUDED.status;
     """
     execute_values(cur, insert_sql, proposed_fixes, page_size=2000)

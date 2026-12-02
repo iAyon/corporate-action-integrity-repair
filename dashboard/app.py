@@ -182,12 +182,13 @@ if ticker_search:
 
 st.markdown(f"**Showing {len(filtered_df):,} matching cases:**")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📋 Review Queue", 
     "🏢 M&A Terms & Inactivation (Goals 4 & 5)",
     "🎯 Intrinio Benchmark Answers (Matt's 6 Examples)", 
     "📊 Statistical Overview", 
-    "⚡ Automated Dataset Patching & Lake Export"
+    "⚡ Automated Dataset Patching & Lake Export",
+    "🕰️ SEC Former Names & Rename/Merger Audit"
 ])
 
 with tab1:
@@ -504,3 +505,94 @@ with tab5:
                 mime="application/json",
                 use_container_width=True
             )
+
+
+with tab6:
+    st.subheader("🕰️ SEC Former Names Timeline & Database Rename/Merger Cross-Check")
+    st.write(
+        "Queries SEC EDGAR Submissions (`https://data.sec.gov/submissions/CIK{cik}.json` `formerNames` + filing dates) "
+        "to verify security trading-date alignment and flag missing corporate renames or mergers across Intrinio's database."
+    )
+
+    col_fn1, col_fn2 = st.columns([1, 2])
+    with col_fn1:
+        lookup_cik = st.text_input("Inspect SEC Former Names by CIK:", value="0001326801").strip()
+        if st.button("🔍 Fetch CIK Name Timeline", use_container_width=True):
+            from src.research.sec_client import SECEdgarClient
+            clean_lookup = lookup_cik.lstrip("0").zfill(10)
+            client = SECEdgarClient()
+            timeline = client.get_former_names(clean_lookup)
+            if timeline:
+                st.session_state["sec_timeline_rows"] = timeline
+                st.session_state["sec_timeline_cik"] = clean_lookup
+            else:
+                st.warning(f"No SEC submissions data found for CIK {clean_lookup}.")
+
+    with col_fn2:
+        if "sec_timeline_rows" in st.session_state and st.session_state["sec_timeline_rows"]:
+            st.markdown(f"**SEC Entity Timeline for CIK `{st.session_state['sec_timeline_cik']}`**")
+            st.dataframe(pd.DataFrame(st.session_state["sec_timeline_rows"]), use_container_width=True)
+        else:
+            st.info("Enter any 10-digit SEC CIK (e.g. `0001326801` for Meta Platforms / Facebook Inc) and click Fetch.")
+
+    st.markdown("---")
+    st.markdown("### 🔎 Database Cross-Check: Missing Renames, Stale Names & Possible Mergers")
+
+    if data_source == "AWS RDS PostgreSQL (Live)":
+        try:
+            conn = get_db_connection()
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute(f"""
+                SELECT to_regclass('{PG_SCHEMA}.sec_rename_merger_audit') AS tbl_exists;
+            """)
+            exists_row = cur.fetchone()
+            if exists_row and exists_row["tbl_exists"]:
+                cur.execute(f"""
+                    SELECT audit_category, COUNT(*) AS cnt
+                    FROM {PG_SCHEMA}.sec_rename_merger_audit
+                    GROUP BY audit_category
+                    ORDER BY cnt DESC;
+                """)
+                cat_rows = cur.fetchall()
+                if cat_rows:
+                    st.dataframe(pd.DataFrame([dict(r) for r in cat_rows]), use_container_width=True)
+
+                selected_audit_cat = st.selectbox(
+                    "Filter Discrepancy Category:",
+                    options=["ALL"] + [r["audit_category"] for r in cat_rows]
+                )
+                if selected_audit_cat == "ALL":
+                    cur.execute(f"""
+                        SELECT security_id, cik, ticker, db_name, db_min_date, db_max_date,
+                               sec_current_name, sec_max_filing_date, audit_category,
+                               name_similarity, explanation, source_url
+                        FROM {PG_SCHEMA}.sec_rename_merger_audit
+                        ORDER BY audit_category, cik
+                        LIMIT 500;
+                    """)
+                else:
+                    cur.execute(f"""
+                        SELECT security_id, cik, ticker, db_name, db_min_date, db_max_date,
+                               sec_current_name, sec_max_filing_date, audit_category,
+                               name_similarity, explanation, source_url
+                        FROM {PG_SCHEMA}.sec_rename_merger_audit
+                        WHERE audit_category = %s
+                        ORDER BY cik
+                        LIMIT 500;
+                    """, (selected_audit_cat,))
+                audit_rows = [dict(r) for r in cur.fetchall()]
+                if audit_rows:
+                    audit_df = pd.DataFrame(audit_rows)
+                    st.dataframe(audit_df, use_container_width=True, height=320)
+                    st.download_button(
+                        label="📥 Download Rename/Merger Audit Discrepancies (CSV)",
+                        data=audit_df.to_csv(index=False),
+                        file_name="sec_rename_merger_audit.csv",
+                        mime="text/csv"
+                    )
+            else:
+                st.info("Audit table `columbia.sec_rename_merger_audit` not populated yet. Run `python -m src.detectors.rename_merger_auditor`.")
+            cur.close()
+            conn.close()
+        except Exception as e:
+            st.error(f"Could not query SEC rename/merger audit table: {e}")
