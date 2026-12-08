@@ -45,6 +45,9 @@ data/output/**/*.json
 .idea/
 .DS_Store
 Thumbs.db
+~$*
+data/output/ppt_preview/
+data/output/ppt15_preview/
 
 # Separate Capstone Projects
 DSI Research/
