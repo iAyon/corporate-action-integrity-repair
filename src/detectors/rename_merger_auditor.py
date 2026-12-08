@@ -11,6 +11,7 @@ and security trading date ranges (min_date..max_date from the Parquet price lake
 
 import hashlib
 import json
+import re
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -365,6 +366,20 @@ def resolve_missing_company_temporally(
     }
 
 
+def is_etf_or_trust_sponsor(db_name: Optional[str], sec_curr_name: Optional[str]) -> bool:
+    """
+    Identifies benign ETF / Exchange-Traded Fund / Series Trust mismatches where an
+    individual fund share class trades under its parent Trust or asset-manager CIK
+    (e.g., 'iShares ETF' filed under 'BlackRock Institutional Trust').
+    Does NOT exempt operating corporations (e.g. 'Spacedev, Inc.') mistakenly linked to a trust CIK.
+    """
+    if not db_name or not sec_curr_name:
+        return False
+    db_re = r"\b(ETF|ETN|INDEX|FUND|FUNDS|TRUST|ISHARES|SPDR|VANGUARD|PROSHARES|INVESCO|WISDOMTREE|DIREXION|POWERSHARES|GLOBAL X|VANECK|DIMENSIONAL|SCHWAB|PIMCO)\b|\b(2X|3X)\b"
+    sec_re = r"\b(TRUST|ETF|SERIES|FUNDS|FUND|BLACKROCK|INVESCO|VANGUARD|MANAGEMENT|ADVISORS|ADVISERS|INDEX|SHARES)\b"
+    return bool(re.search(db_re, db_name, re.IGNORECASE) and re.search(sec_re, sec_curr_name, re.IGNORECASE))
+
+
 def _ensure_audit_table_exists():
     conn = get_db_connection()
     cur = conn.cursor()
@@ -424,6 +439,7 @@ def audit_database_for_missing_renames_mergers(
         "active_trading_during_sec_rename": 0,
         "cik_name_mismatch_possible_merger": 0,
         "trading_after_sec_filings_ended": 0,
+        "verified_fund_trust_sponsor": 0,
         "verified_historical_former_name": 0,
         "verified_current_name": 0,
         "cik_not_in_sec_submissions": 0,
@@ -501,12 +517,18 @@ def audit_database_for_missing_renames_mergers(
         # Priority 2: Intrinio name matches NEITHER current name NOR any formerNames
         elif not curr_ok and (best_former is None or not best_former["ok"]):
             best_sim = max(curr_sim, best_former["sim"] if best_former else 0.0)
-            category = "cik_name_mismatch_possible_merger"
-            former_list = [f"{iv.get('name')} ({iv.get('to_date')})" for iv in ivs if not iv.get("is_current")]
-            expl = (
-                f"DB name '{db_name}' (traded {min_d}..{max_d}) matches neither SEC current name '{sec_curr_name}' "
-                f"nor formerNames {former_list[:3]} (max sim {best_sim:.2f}). Possible missed merger, spinoff, or mislinked CIK."
-            )
+            if is_etf_or_trust_sponsor(db_name, sec_curr_name):
+                category = "verified_fund_trust_sponsor"
+                expl = (
+                    f"ETF/Fund security '{db_name}' registers under its trust/sponsor CIK '{sec_curr_name}'."
+                )
+            else:
+                category = "cik_name_mismatch_possible_merger"
+                former_list = [f"{iv.get('name')} ({iv.get('to_date')})" for iv in ivs if not iv.get("is_current")]
+                expl = (
+                    f"DB name '{db_name}' (traded {min_d}..{max_d}) matches neither SEC current name '{sec_curr_name}' "
+                    f"nor formerNames {former_list[:3]} (max sim {best_sim:.2f}). Possible missed merger, spinoff, or mislinked CIK."
+                )
         # Priority 3: Security traded > 365 days past SEC max filing date
         elif days_past_sec > 365:
             category = "trading_after_sec_filings_ended"

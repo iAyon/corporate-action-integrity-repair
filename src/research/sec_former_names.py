@@ -285,11 +285,12 @@ def collect_database_ciks(parquet_dir: Path = PARQUET_DIR) -> Set[str]:
     try:
         conn = get_db_connection()
         cur = conn.cursor()
-        cur.execute(f"SELECT DISTINCT cik FROM {PG_SCHEMA}.flagged_candidates WHERE cik IS NOT NULL;")
-        for (v,) in cur.fetchall():
-            s = str(v).strip().lstrip("0")
-            if s.isdigit():
-                ciks.add(s.zfill(10))
+        for tbl in ("flagged_candidates", "proposed_fixes"):
+            cur.execute(f"SELECT DISTINCT cik FROM {PG_SCHEMA}.{tbl} WHERE cik IS NOT NULL;")
+            for (v,) in cur.fetchall():
+                s = str(v).strip().lstrip("0")
+                if s.isdigit():
+                    ciks.add(s.zfill(10))
         cur.close()
         conn.close()
     except Exception as e:

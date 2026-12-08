@@ -10,6 +10,7 @@ from src.detectors.rename_merger_auditor import (
     date_ranges_overlap,
     verify_temporal_entity_match,
     resolve_missing_company_temporally,
+    is_etf_or_trust_sponsor,
 )
 
 
@@ -164,6 +165,13 @@ class TestSECFormerNamesAndTemporalMatching(unittest.TestCase):
         )
         self.assertFalse(res["is_valid"])
         self.assertEqual(res["verdict"], "name_mismatch")
+
+    def test_etf_trust_sponsor_classification(self):
+        # Benign ETF/Trust filing under asset manager or series trust should be exempted
+        self.assertTrue(is_etf_or_trust_sponsor("iShares ESG Optimized MSCI USA ETF", "BlackRock Institutional Trust Company, N.A."))
+        self.assertTrue(is_etf_or_trust_sponsor("Cambria Core Equity ETF", "Cambria Investment Management, L.P."))
+        # Operating company mistakenly linked to ETF Series Solutions must NOT be exempted
+        self.assertFalse(is_etf_or_trust_sponsor("Spacedev, Inc.", "ETF Series Solutions"))
 
 
 if __name__ == "__main__":

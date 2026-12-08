@@ -47,7 +47,8 @@ st.sidebar.header("🌐 Data Source")
 data_source = st.sidebar.radio("Select Backend:", ["AWS RDS PostgreSQL (Live)", "Local JSON / Parquet"], index=0)
 
 
-def load_pg_data(limit=2500):
+@st.cache_data(ttl=60, show_spinner=False)
+def load_pg_data(limit=15000):
     try:
         conn = get_db_connection()
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -62,7 +63,11 @@ def load_pg_data(limit=2500):
                 c.volume, c.why_flagged
             FROM {PG_SCHEMA}.proposed_fixes p
             LEFT JOIN {PG_SCHEMA}.flagged_candidates c ON p.case_id = c.case_id
-            ORDER BY p.confidence DESC, p.ticker
+            ORDER BY CASE p.status
+                WHEN 'pending_review' THEN 0
+                WHEN 'approved' THEN 1
+                ELSE 2
+            END, p.confidence DESC, p.ticker
             LIMIT %s;
         """
         cur.execute(query, (limit,))
@@ -86,6 +91,7 @@ def update_pg_fix(fix_id, status, reviewer, notes):
     conn.commit()
     cur.close()
     conn.close()
+    st.cache_data.clear()
 
 
 def update_pg_evidence(fix_id, source_id, source_url, new_explanation):
@@ -99,6 +105,7 @@ def update_pg_evidence(fix_id, source_id, source_url, new_explanation):
     conn.commit()
     cur.close()
     conn.close()
+    st.cache_data.clear()
 
 
 def insert_pg_fix(fix: dict):
@@ -128,6 +135,7 @@ def insert_pg_fix(fix: dict):
     conn.commit()
     cur.close()
     conn.close()
+    st.cache_data.clear()
 
 
 def load_local_data():
@@ -140,7 +148,7 @@ def load_local_data():
 
 if data_source == "AWS RDS PostgreSQL (Live)":
     st.sidebar.success(f"Connected to AWS RDS:\n`{PG_HOST[:35]}...` (Schema: `{PG_SCHEMA}`)")
-    limit_cases = st.sidebar.number_input("Max records to display", min_value=100, max_value=15000, value=2500, step=500)
+    limit_cases = st.sidebar.number_input("Max records to display", min_value=100, max_value=20000, value=15000, step=500)
     df = load_pg_data(limit=limit_cases)
 else:
     df = load_local_data()
@@ -193,7 +201,7 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
 
 with tab1:
     display_cols = ["fix_id", "ticker", "date", "type", "field", "current_value", "value", "verdict", "confidence", "status"]
-    st.dataframe(filtered_df[[c for c in display_cols if c in filtered_df.columns]], use_container_width=True, height=280)
+    st.dataframe(filtered_df[[c for c in display_cols if c in filtered_df.columns]], width="stretch", height=280)
 
     st.markdown("---")
     st.subheader("🧐 Case Details & Verification")
@@ -233,7 +241,7 @@ with tab1:
                     )
 
                 # Interactive AI / Text Mining Button
-                if st.button("🔎 Mine SEC Filing Text (Form 8-K / 6-K / 10-Q)", use_container_width=True):
+                if st.button("🔎 Mine SEC Filing Text (Form 8-K / 6-K / 10-Q)", width="stretch"):
                     with st.spinner(f"Mining SEC EDGAR archives for CIK {clean_cik} around {selected_row.get('date')}..."):
                         parser = SECFilingParser()
                         try:
@@ -277,13 +285,13 @@ with tab1:
             review_notes = st.text_area("Review Notes", selected_row.get("review_notes") or "")
 
             btn1, btn2 = st.columns(2)
-            if btn1.button("✅ Approve Fix", use_container_width=True):
+            if btn1.button("✅ Approve Fix", width="stretch"):
                 if data_source == "AWS RDS PostgreSQL (Live)":
                     update_pg_fix(selected_fix_id, "approved", reviewer_name, review_notes)
                 st.success(f"Fix `{selected_fix_id}` approved in {data_source}!")
                 st.rerun()
 
-            if btn2.button("❌ Reject / Request Research", use_container_width=True):
+            if btn2.button("❌ Reject / Request Research", width="stretch"):
                 if data_source == "AWS RDS PostgreSQL (Live)":
                     update_pg_fix(selected_fix_id, "rejected", reviewer_name, review_notes)
                 st.warning(f"Fix `{selected_fix_id}` marked rejected.")
@@ -314,7 +322,7 @@ with tab2:
     target_cik_input = c_m2.text_input("Target CIK:", value=preset["cik"]).strip()
     target_date_input = c_m3.text_input("Approx. Effective/Filing Date (YYYY-MM-DD):", value=preset["date"]).strip()
 
-    if st.button("🔎 Mine M&A Terms from SEC EDGAR", use_container_width=True):
+    if st.button("🔎 Mine M&A Terms from SEC EDGAR", width="stretch"):
         if not target_cik_input:
             st.error("Please provide a valid SEC CIK.")
         else:
@@ -368,7 +376,7 @@ with tab2:
         )
         st.json(proposed_fix_dict)
 
-        if st.button("🚀 Push Proposed M&A Fix to AWS RDS (columbia.proposed_fixes)", use_container_width=True):
+        if st.button("🚀 Push Proposed M&A Fix to AWS RDS (columbia.proposed_fixes)", width="stretch"):
             insert_pg_fix(proposed_fix_dict)
             st.success(f"✅ M&A Proposed Fix `{proposed_fix_dict['fix_id']}` saved to AWS RDS!")
             st.toast("Record available in Review Queue for approval!")
@@ -385,7 +393,7 @@ with tab3:
         with open(bench_file, "r", encoding="utf-8") as f:
             bench_data = json.load(f)
         if bench_data:
-            st.dataframe(pd.DataFrame(list(bench_data.values())), use_container_width=True)
+            st.dataframe(pd.DataFrame(list(bench_data.values())), width="stretch")
 
     ex1, ex2 = st.columns(2)
     with ex1:
@@ -455,7 +463,7 @@ with tab5:
         patch_parquet_lake = st.checkbox("Patch physical Parquet data lake files (`data/patched_parquet/`)", value=True)
         dry_run_opt = st.checkbox("Dry Run Preview (do not commit changes)", value=False)
 
-        if st.button("🚀 Execute Patch Pipeline", use_container_width=True, disabled=len(approved_df) == 0):
+        if st.button("🚀 Execute Patch Pipeline", width="stretch", disabled=len(approved_df) == 0):
             with st.spinner("Applying patches and recalculating historical adjustments..."):
                 rep = execute_patch_pipeline(
                     dry_run=dry_run_opt,
@@ -471,9 +479,10 @@ with tab5:
                     st.write(f"  - **Parquet Files Modified:** {pm['files_modified']} ({pm['rows_affected']:,} rows updated)")
                     if pm.get("continuity_verifications"):
                         st.markdown("#### ✅ Split Continuity Verification")
-                        st.dataframe(pd.DataFrame(pm["continuity_verifications"]))
+                        st.dataframe(pd.DataFrame(pm["continuity_verifications"]), width="stretch")
                 st.toast("Audit log recorded in columbia.applied_patches!")
                 if not dry_run_opt:
+                    st.cache_data.clear()
                     st.rerun()
 
     with col_p2:
@@ -485,7 +494,7 @@ with tab5:
                 data=json_str,
                 file_name="approved_fixes.json",
                 mime="application/json",
-                use_container_width=True
+                width="stretch"
             )
             csv_str = approved_df.to_csv(index=False)
             st.download_button(
@@ -493,7 +502,7 @@ with tab5:
                 data=csv_str,
                 file_name="approved_fixes.csv",
                 mime="text/csv",
-                use_container_width=True
+                width="stretch"
             )
         else:
             st.info("No fixes currently marked as 'approved'. Use the Review Queue to verify fixes first.")
@@ -506,7 +515,7 @@ with tab5:
                 data=audit_str,
                 file_name="applied_patches_audit.json",
                 mime="application/json",
-                use_container_width=True
+                width="stretch"
             )
 
 
@@ -520,7 +529,7 @@ with tab6:
     col_fn1, col_fn2 = st.columns([1, 2])
     with col_fn1:
         lookup_cik = st.text_input("Inspect SEC Former Names by CIK:", value="0001326801").strip()
-        if st.button("🔍 Fetch CIK Name Timeline", use_container_width=True):
+        if st.button("🔍 Fetch CIK Name Timeline", width="stretch"):
             from src.research.sec_client import SECEdgarClient
             clean_lookup = lookup_cik.lstrip("0").zfill(10)
             client = SECEdgarClient()
@@ -534,7 +543,7 @@ with tab6:
     with col_fn2:
         if "sec_timeline_rows" in st.session_state and st.session_state["sec_timeline_rows"]:
             st.markdown(f"**SEC Entity Timeline for CIK `{st.session_state['sec_timeline_cik']}`**")
-            st.dataframe(pd.DataFrame(st.session_state["sec_timeline_rows"]), use_container_width=True)
+            st.dataframe(pd.DataFrame(st.session_state["sec_timeline_rows"]), width="stretch")
         else:
             st.info("Enter any 10-digit SEC CIK (e.g. `0001326801` for Meta Platforms / Facebook Inc) and click Fetch.")
 
@@ -558,7 +567,7 @@ with tab6:
                 """)
                 cat_rows = cur.fetchall()
                 if cat_rows:
-                    st.dataframe(pd.DataFrame([dict(r) for r in cat_rows]), use_container_width=True)
+                    st.dataframe(pd.DataFrame([dict(r) for r in cat_rows]), width="stretch")
 
                 selected_audit_cat = st.selectbox(
                     "Filter Discrepancy Category:",
@@ -586,7 +595,7 @@ with tab6:
                 audit_rows = [dict(r) for r in cur.fetchall()]
                 if audit_rows:
                     audit_df = pd.DataFrame(audit_rows)
-                    st.dataframe(audit_df, use_container_width=True, height=320)
+                    st.dataframe(audit_df, width="stretch", height=320)
                     st.download_button(
                         label="📥 Download Rename/Merger Audit Discrepancies (CSV)",
                         data=audit_df.to_csv(index=False),
